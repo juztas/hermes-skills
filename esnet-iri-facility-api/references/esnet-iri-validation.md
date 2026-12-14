@@ -1,4 +1,26 @@
-# ESnet IRI API validation notes (2026-10-14)
+# ESnet IRI API validation notes
+
+## 2026-11-23 update
+
+Checked without a token, because every AmSC PAT available had expired. Public calls were made against East v2, and the deployed adapter was read directly: the image `quay.io/amscesnet/esnetiri:v2-latest`, rolled out 2026-11-23 13:24 UTC, plus its `/etc/esnet_state.yaml` and project mapping. Authenticated behaviour below comes from that code and was not re-run over HTTP.
+
+| # | Check | Result |
+|---|-------|--------|
+| 1 | `GET /status/resources` | 200, same 7 resources and IDs; `resource_type` is now a URN (`urn:doe-iri:resource:compute:system`, ...) |
+| 2 | `GET /status/resources/{COMPUTE}` | `attributes.node_types`: `batch` (default, 11 CPU instance types, $0.09 to $2.07/h), `batch-gpu` (`g4dn.xlarge`, 1 T4), `batch-p4d` (5 eight-GPU types, $14.39 to $32.48/h, `min_gpus_per_job: 2`); limits 32 cores / 64 GiB per pod, queue 100 cores / 2000 GiB / 8 GPUs / 50 pods, `job_ttl_seconds: 604800` |
+| 3 | same, `attributes.mpi_notes` | present since 2026-12-13: multi-node MPI is on. Absent means it is switched off (the code supports it, the deployed state has no `mpi` block) |
+| 4 | `GET /api/v2/openapi.json` | new since 2026-10-14: `GET /compute/resources`, `POST /filesystem/resources`, `POST /filesystem/file`, `GET /storage/access-endpoints/{id}`, `DELETE /task/{id}`, deeper allocation paths, `Idempotency-Key` header on submit/update |
+| 5 | Idempotency (code) | no `IRI_IDEMPOTENCY_STORE` in the deployment, so any request with `Idempotency-Key` gets 400 `This deployment does not support the Idempotency-Key header` |
+| 6 | Job status (code) | queued jobs report `PENDING: <Kueue reason>` in `status.message`; `exit_code` is 0 for completed, -1 otherwise |
+| 7 | Submit refusals (code) | 400 for unknown or unavailable `node_type`/`instance_type`, GPU/CPU mismatch, fewer than 2 GPUs on `batch-p4d`, a pod larger than the pinned instance, a job larger than the queue (`Job can never start: ...`), and payloads over 512 KB |
+| 8 | Allocations (state) | every project has a compute and a storage allocation in `urn:doe-iri:allocation:currency:usd` (`hackathon2610-project` and `amsc-early-access`: $100 each); usage is filled from the usage database, 503 if it can't be read |
+| 9 | Project mapping | `genesis-mission-october-2026-hackathon` -> `hackathon2610` (shared); `amsc-early-access-for-testing` -> `amsc-early-access`; plus staff-only projects |
+| 10 | `GET /account/whoami` with an expired PAT (live) | 401 problem+json, `detail`: `AmSC authentication failed: AmSC token has expired. \|\| Facility Specific authentication failed: 403: Token not accepted by any provider` |
+| 11 | Job runtime (cluster run 2026-11-23, Jobs built by the deployed code) | pre/main/post scripts run, `stdout_path` honoured, cancel stops the pod in about 2 s and deletes the job |
+
+To re-run the authenticated checks, get a fresh MyAmSC PAT and run the helper smoke test at the end of this file.
+
+## 2026-10-14 pass
 
 Live checks against ESnet Facility East and West using a production MyAmSC PAT
 (`iss=https://identity.amsc.ornl.gov/am/oauth2`, `aud=https://api.amsc.energy.gov`,
@@ -94,7 +116,10 @@ Evidence from earlier jobs on the same account (read back via `view`): the job r
 
     S=/opt/data/skills/research/esnet-iri-facility-api/scripts/esnet_iri_client.py
     python3 $S status                 # no token needed
+    python3 $S nodetypes              # node types, USD/hour, limits, MPI on/off (no token needed)
     python3 $S whoami                 # account + non-secret token facts
     python3 $S jobs                   # only your jobs (amsc/sub filter)
+    python3 $S allocations            # USD allocation and usage per project
+    python3 $S endpoints              # Globus collections you can use
     python3 $S submit --script 'echo hello from $(hostname); nproc; free -g' --wait
     python3 $S output <job_id>

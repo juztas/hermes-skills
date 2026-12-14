@@ -20,9 +20,9 @@ Library use:
     api.wait_job(job["id"]); api.job_output(job["id"])
 
 CLI use (python3 esnet_iri_client.py -h):
-    status | whoami | projects | locations | jobs [--all] | job ID
-    submit --script '...' [--wait] | cancel ID | output ID
-    ls | stat | view | head | tail | checksum | mkdir | rm | cp | mv | upload
+    status | nodetypes | whoami | projects | allocations | locations | endpoints
+    jobs [--all] | job ID | submit --script '...' [--wait] | cancel ID | output ID
+    ls | stat | file | view | head | tail | checksum | mkdir | rm | cp | mv | upload
 """
 import argparse
 import base64
@@ -176,43 +176,111 @@ class ESnetIRI:
     def capabilities(self):
         return self._get("/account/capabilities")
 
+    def project_allocations(self):
+        """Every project's allocations. Entries are in USD (unit
+        urn:doe-iri:allocation:currency:usd) with `usage` = dollars charged so far."""
+        projects = self.projects()
+        if not isinstance(projects, list):
+            return projects  # error body
+        return {prj["id"]: self.allocations(prj["id"]) for prj in projects}
+
     def storage_locations(self, resource_id=STORAGE, intent=None):
         return self._get(f"/storage/locations/{resource_id}", params={"intent": intent} if intent else None)
+
+    def access_endpoints(self, resource_id=STORAGE, protocol=None):
+        """Globus collections THIS user can use (often an empty list)."""
+        return self._get(f"/storage/access-endpoints/{resource_id}",
+                         params={"protocol": protocol} if protocol else None)
+
+    def compute_info(self, resource_id=COMPUTE):
+        """Node types (with instance types, CPUs, memory, USD/hour) and limits, from the
+        public resource document. `mpi_enabled` is True only when the facility publishes
+        attributes.mpi_notes, i.e. multi-node MPI is switched on."""
+        attrs = self.resource(resource_id).get("attributes") or {}
+        keys = ("max_container_cpu_cores", "max_container_memory_gib", "max_concurrent_jobs",
+                "max_concurrent_pods", "configured_cpu_core_count", "configured_memory_gib",
+                "configured_gpu_count", "job_ttl_seconds", "default_container_image")
+        return {
+            "limits": {k: attrs.get(k) for k in keys},
+            "mpi_enabled": bool(attrs.get("mpi_notes")),
+            "mpi_notes": attrs.get("mpi_notes"),
+            "node_types": attrs.get("node_types") or [],
+        }
 
     # ---- compute (Kubernetes Jobs) ----
     @staticmethod
     def bash_job(script, name=None, image="ubuntu:22.04", cpus=1, memory_gib=1.0, gpus=0,
                  duration=3600, nodes=1, directory=None, environment=None,
-                 stdout_path=None, stderr_path=None):
-        """Job spec that runs `script` with `bash -lc` inside `image` (image must ship bash)."""
+                 stdout_path=None, stderr_path=None, node_type=None, instance_type=None,
+                 pre_launch=None, post_launch=None):
+        """Job spec that runs `script` with `bash -lc` inside `image` (image must ship bash).
+
+        cpus, memory_gib and gpus are per pod. node_type / instance_type pin the job to
+        a node type or an exact EC2 type from `compute_info()["node_types"]`.
+        """
         # Pods run as a uid with no passwd entry, so HOME is "/" (not writable);
         # point it at the user's EFS home. IRI_USER_ID is set by the facility.
         script = 'export HOME="/data/home/${IRI_USER_ID}"\n' + script
+        return ESnetIRI._job("bash", ["-lc", script], name, image, nodes, 1, cpus, memory_gib, gpus,
+                             duration, directory, environment, stdout_path, stderr_path,
+                             node_type, instance_type, pre_launch, post_launch)
+
+    @staticmethod
+    def mpi_job(executable, arguments=(), name=None, image="mpioperator/mpich:v0.8.2", nodes=2,
+                ranks_per_node=1, process_count=None, cpus_per_rank=1, memory_gib_per_rank=1.0,
+                duration=3600, directory=None, stdout_path=None, stderr_path=None,
+                node_type=None, instance_type=None, launcher="mpiexec"):
+        """Job spec for an MPI program (`launcher` mpiexec or mpirun).
+
+        Only when compute_info()["mpi_enabled"] is True do several nodes form one MPI
+        job (all pods start together, ranks launched without ssh by MPICH Hydra, so the
+        image needs an MPICH-family mpiexec and bash). Otherwise every pod runs its
+        own separate `launcher executable` and the ranks never see each other.
+        """
+        spec = ESnetIRI._job(executable, list(arguments), name, image, nodes, ranks_per_node,
+                             cpus_per_rank, memory_gib_per_rank, 0, duration, directory, None,
+                             stdout_path, stderr_path, node_type, instance_type, None, None)
+        spec["launcher"] = launcher
+        if process_count:
+            spec["resources"]["process_count"] = process_count
+        return spec
+
+    @staticmethod
+    def _job(executable, arguments, name, image, nodes, processes_per_node, cpus, memory_gib, gpus,
+             duration, directory, environment, stdout_path, stderr_path, node_type, instance_type,
+             pre_launch, post_launch):
         resources = {
             "node_count": nodes,
-            "processes_per_node": 1,
+            "processes_per_node": processes_per_node,
             "cpu_cores_per_process": cpus,
-            "memory": int(memory_gib * 1024 ** 3),
+            "memory": int(memory_gib * 1024 ** 3),  # bytes per process
         }
         # Every ResourceSpec integer has minimum 1, so gpu_cores_per_process: 0
         # is rejected (422). Omit it for CPU-only jobs.
         if gpus:
             resources["gpu_cores_per_process"] = gpus
+        attributes = {"duration": duration}
+        custom = {k: v for k, v in (("node_type", node_type), ("instance_type", instance_type)) if v}
+        if custom:
+            attributes["custom_attributes"] = custom
         spec = {
             "name": name or f"hermes-{dt.datetime.now(dt.timezone.utc):%Y%m%d-%H%M%S}",
-            "executable": "bash",
-            "arguments": ["-lc", script],
+            "executable": executable,
+            "arguments": arguments,
             "container": {"image": image},
             "environment": environment or {},
             "resources": resources,
-            "attributes": {"duration": duration},
+            "attributes": attributes,
         }
-        for key, val in (("directory", directory), ("stdout_path", stdout_path), ("stderr_path", stderr_path)):
+        for key, val in (("directory", directory), ("stdout_path", stdout_path), ("stderr_path", stderr_path),
+                         ("pre_launch", pre_launch), ("post_launch", post_launch)):
             if val:
                 spec[key] = val
         return spec
 
     def submit_job(self, spec, resource_id=COMPUTE):
+        # No Idempotency-Key header: ESnet has no idempotency store and answers 400 to
+        # any request carrying one. After a timeout, check my_jobs() before resubmitting.
         return self._req("POST", f"/compute/job/{resource_id}", body=spec)
 
     def job(self, job_id, resource_id=COMPUTE, include_spec=False):
@@ -233,7 +301,9 @@ class ESnetIRI:
         return self.jobs(filters={"amsc/sub": sub}, **kw)
 
     def cancel_job(self, job_id, resource_id=COMPUTE):
-        return self._req("DELETE", f"/compute/cancel/{resource_id}/{job_id}")[0]  # 204 = accepted
+        # 204 = accepted. The pod stops within seconds and the job then disappears:
+        # a later GET returns 404, not "canceled".
+        return self._req("DELETE", f"/compute/cancel/{resource_id}/{job_id}")[0]
 
     def wait_job(self, job_id, timeout=900, interval=5, resource_id=COMPUTE):
         last = None
@@ -319,6 +389,9 @@ class ESnetIRI:
     def checksum(self, path):
         return self._fs("checksum", {"path": path})
 
+    def file_type(self, path):
+        return self._fs("file", {"path": path})
+
     def mkdir(self, path, parent=True):
         return self._fs("mkdir", {"path": path, "parent": parent})
 
@@ -351,9 +424,12 @@ def main(argv=None):
     ap.add_argument("--base", help=f"API base URL (default $ESNET_IRI_BASE_URL or {DEFAULT_BASE})")
     sp = ap.add_subparsers(dest="cmd", required=True)
     sp.add_parser("status", help="resources + current status (no token needed)")
+    sp.add_parser("nodetypes", help="node/instance types, USD/hour, limits, MPI on/off (no token needed)")
     sp.add_parser("whoami", help="ESnet account + non-secret token facts")
     sp.add_parser("projects")
+    sp.add_parser("allocations", help="USD allocations and usage of your projects")
     sp.add_parser("locations", help="your home/project paths")
+    sp.add_parser("endpoints", help="Globus collections you can use")
     p = sp.add_parser("jobs", help="your jobs (filtered by your AmSC sub)")
     p.add_argument("--all", action="store_true", help="every user's jobs in the namespace")
     p.add_argument("--historical", action="store_true")
@@ -365,10 +441,12 @@ def main(argv=None):
     p.add_argument("--script", required=True)
     p.add_argument("--image", default="ubuntu:22.04", help="must contain bash")
     p.add_argument("--name")
-    p.add_argument("--cpus", type=int, default=1)
-    p.add_argument("--memory-gib", type=float, default=1.0)
-    p.add_argument("--gpus", type=int, default=0)
-    p.add_argument("--nodes", type=int, default=1, help="N independent pods (not MPI)")
+    p.add_argument("--cpus", type=int, default=1, help="CPU cores per pod")
+    p.add_argument("--memory-gib", type=float, default=1.0, help="memory per pod")
+    p.add_argument("--gpus", type=int, default=0, help="GPUs per pod")
+    p.add_argument("--nodes", type=int, default=1, help="N independent pods, at most 5 running at once")
+    p.add_argument("--node-type", help="batch | batch-gpu | batch-p4d (see nodetypes)")
+    p.add_argument("--instance-type", help="exact EC2 type marked selectable (see nodetypes)")
     p.add_argument("--duration", type=int, default=3600, help="seconds")
     p.add_argument("--wait", action="store_true", help="wait for a terminal state, then print output")
     p.add_argument("--timeout", type=int, default=900)
@@ -377,7 +455,7 @@ def main(argv=None):
     p = sp.add_parser("output", help="tail a job's stdout/stderr")
     p.add_argument("job_id")
     p.add_argument("--bytes", type=int, default=8192)
-    for verb in ("ls", "stat", "checksum", "rm", "mkdir"):
+    for verb in ("ls", "stat", "file", "checksum", "rm", "mkdir"):
         sp.add_parser(verb).add_argument("path")
     for verb in ("view", "head", "tail"):
         p = sp.add_parser(verb)
@@ -399,12 +477,31 @@ def main(argv=None):
         for r in api.resources():
             print(f"{r['name']:22s} {r['id']}  {r['current_status']:9s} {r['resource_type']}")
         return 0
+    if a.cmd == "nodetypes":
+        info = api.compute_info()
+        print(f"MPI across nodes: {'enabled' if info['mpi_enabled'] else 'not enabled'}")
+        print("limits: " + ", ".join(f"{k}={v}" for k, v in info["limits"].items()))
+        for nt in info["node_types"]:
+            print(f"\n{nt['name']}{' (default)' if nt.get('default') else ''}: {nt.get('description', '')}"
+                  f"  max_nodes={nt.get('max_nodes')} min_gpus_per_job={nt.get('min_gpus_per_job', 0)}"
+                  f"  available={nt.get('available')}")
+            for it, d in (nt.get("instance_types") or {}).items():
+                cost = d.get("cost") or {}
+                print(f"  {it:16s} {d.get('cpu_cores', '?'):>4} cores {d.get('memory_gib', '?'):>5} GiB"
+                      f"  {d.get('gpus') or '':>2}{' GPU' if d.get('gpus') else '    '}"
+                      f"  {cost.get('value', '?')} {cost.get('unit', '')}"
+                      f"{'' if d.get('selectable') else '  (not selectable)'}")
+        return 0
     if a.cmd == "whoami":
         _print({"whoami": api.whoami(), "token": api.token_info(), "base": api.base})
     elif a.cmd == "projects":
         _print(api.projects())
+    elif a.cmd == "allocations":
+        _print(api.project_allocations())
     elif a.cmd == "locations":
         _print(api.storage_locations())
+    elif a.cmd == "endpoints":
+        _print(api.access_endpoints())
     elif a.cmd == "jobs":
         kw = {"historical": a.historical, "include_spec": a.spec}
         _print(api.jobs(**kw) if a.all else api.my_jobs(**kw))
@@ -412,7 +509,8 @@ def main(argv=None):
         _print(api.job(a.job_id, include_spec=a.spec))
     elif a.cmd == "submit":
         spec = ESnetIRI.bash_job(a.script, name=a.name, image=a.image, cpus=a.cpus,
-                                 memory_gib=a.memory_gib, gpus=a.gpus, duration=a.duration, nodes=a.nodes)
+                                 memory_gib=a.memory_gib, gpus=a.gpus, duration=a.duration, nodes=a.nodes,
+                                 node_type=a.node_type, instance_type=a.instance_type)
         code, resp = api.submit_job(spec)
         _print({"http": code, "response": resp})
         if code >= 400 or not a.wait:
@@ -428,6 +526,8 @@ def main(argv=None):
         _print(api.view(a.path, a.bytes, a.offset))
     elif a.cmd in ("head", "tail"):
         _print(getattr(api, a.cmd)(a.path, a.bytes))
+    elif a.cmd == "file":
+        _print(api.file_type(a.path))
     elif a.cmd in ("ls", "stat", "checksum", "rm", "mkdir"):
         _print(getattr(api, a.cmd)(a.path))
     elif a.cmd in ("cp", "mv"):
